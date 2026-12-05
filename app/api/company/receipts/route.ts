@@ -73,21 +73,29 @@ export async function GET(req: NextRequest) {
     const explicitFrom = params.get('from');
     const explicitTo = params.get('to');
 
-    const range = explicitFrom && explicitTo ? { from: explicitFrom, to: explicitTo } : monthRange(month);
+    const range = explicitFrom && explicitTo ? { from: explicitFrom, to: explicitTo } : month === 'all' ? null : monthRange(month);
     const admin = createAdminSupabase();
 
-    const fetchRange = async (from: string, to: string) => {
+    const applyReceiptLicense = (query: any, lic: string | null) => {
+      if (!lic || lic === 'all') return query;
+      if (lic === 'main' || lic === companyId) {
+        return query.or(`license_id.is.null,license_id.eq.main,license_id.eq.${companyId}`);
+      }
+      return applyLicenseFilter(query, lic);
+    };
+
+    const fetchRange = async (from?: string, to?: string) => {
       const build = (withLicense: boolean) => {
         let query = admin
           .from('receipt_intakes')
           .select('*')
           .eq('company_id', companyId)
-          .gte('invoice_date', from)
-          .lte('invoice_date', to)
           .order('invoice_date', { ascending: false })
           .order('created_at', { ascending: false })
           .limit(1000);
-        if (withLicense) query = applyLicenseFilter(query, licenseId);
+        if (from) query = query.gte('invoice_date', from);
+        if (to) query = query.lte('invoice_date', to);
+        if (withLicense) query = applyReceiptLicense(query, licenseId);
         return query;
       };
       const { data, error } = await build(true);
@@ -101,7 +109,7 @@ export async function GET(req: NextRequest) {
       throw new Error(error.message);
     };
 
-    const rows = range ? await fetchRange(range.from, range.to) : [];
+    const rows = range ? await fetchRange(range.from, range.to) : await fetchRange();
 
     let previousSummary: ReturnType<typeof summarize> | null = null;
     if (month && !explicitFrom) {

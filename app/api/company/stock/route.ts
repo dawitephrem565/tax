@@ -24,10 +24,10 @@ export async function GET(req: NextRequest) {
       prodQuery = prodQuery.eq('company_id', companyId);
     }
     if (licenseId && licenseId !== 'all') {
-      try {
+      if (licenseId === 'main' || (companyId && licenseId === companyId)) {
+        prodQuery = prodQuery.or(`license_id.is.null,license_id.eq.main,license_id.eq.${licenseId}`);
+      } else {
         prodQuery = prodQuery.eq('license_id', licenseId);
-      } catch {
-        // column may not exist
       }
     }
 
@@ -40,7 +40,8 @@ export async function GET(req: NextRequest) {
       products = (retry.data || []).filter((p: any) => {
         if (p.license_id) return p.license_id === licenseId;
         if (p.code?.includes(`[Lic: ${licenseId}]`) || p.name?.includes(`[Lic: ${licenseId}]`)) return true;
-        if (licenseId === 'main' && !p.code?.includes('[Lic: ') && !p.name?.includes('[Lic: ')) return true;
+        // When stock_products has no license_id column, show untagged company products instead of hiding them
+        if (!p.code?.includes('[Lic: ') && !p.name?.includes('[Lic: ')) return true;
         return false;
       });
       prodErr = null;
