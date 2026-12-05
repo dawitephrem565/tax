@@ -506,7 +506,9 @@ export default function UserDashboard({ user, onLogout }: UserDashboardProps) {
     setOcrLoading(true);
     toast.info(`Extracting fiscal fields from ${file.name}...`);
     try {
+      const token = getAuthToken();
       const formData = new FormData();
+      if (user?.companyId) formData.append('companyId', user.companyId);
       if (type === 'invoice') {
         formData.append('companyDocument', prepared);
       } else if (invoicePath) {
@@ -525,6 +527,7 @@ export default function UserDashboard({ user, onLogout }: UserDashboardProps) {
 
       const res = await fetch('/api/ocr/extract-receipt', {
         method: 'POST',
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         body: formData,
       });
 
@@ -536,7 +539,7 @@ export default function UserDashboard({ user, onLogout }: UserDashboardProps) {
         setPartnerName(d.partner_name ?? '');
         setPartnerTin(d.partner_tin ?? '');
         setReceiptUntaxed(d.untaxed_amount ?? null);
-        setReceiptWhtRate(d.wht_rate ?? 0);
+        setReceiptWhtRate(d.wht_rate || d.wht_suggested_rate || 0);
         setExtractedVat(d.vat_amount ?? null);
         setExtractedTotal(d.total_amount ?? null);
         setExtractedLines(Array.isArray(d.lines) ? d.lines : []);

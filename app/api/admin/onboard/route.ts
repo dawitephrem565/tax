@@ -125,6 +125,10 @@ export async function POST(req: Request) {
       )
     }
 
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+    const rawBusinessTypeId = company.businessTypeId ? String(company.businessTypeId).trim() : ""
+    const businessTypeId = UUID_RE.test(rawBusinessTypeId) ? rawBusinessTypeId : null
+
     const companyPayload: Record<string, unknown> = {
       name,
       tin,
@@ -132,16 +136,11 @@ export async function POST(req: Request) {
       address: address || null,
       phone: phone || null,
       manager_phone: managerPhone || null,
-      business_type_id: company.businessTypeId || null,
+      business_type_id: businessTypeId,
       status: "approved",
       approved_at: new Date().toISOString(),
       approved_by: auth.ctx.userId,
     }
-
-    if (companyType) companyPayload.company_type = companyType
-    if (memberCount) companyPayload.member_count = memberCount
-    if (branchRegion) companyPayload.branch_region = branchRegion
-    if (branchOffice) companyPayload.branch_office = branchOffice
 
     const { data: created, error: companyError } = await admin
       .from("companies")
@@ -151,7 +150,10 @@ export async function POST(req: Request) {
 
     if (companyError || !created) {
       console.error("Onboarding company error:", companyError)
-      return NextResponse.json({ error: "Could not create the company" }, { status: 500 })
+      return NextResponse.json(
+        { error: companyError?.message || "Could not create the company" },
+        { status: 500 }
+      )
     }
 
     const companyId = created.id as string
@@ -215,10 +217,16 @@ export async function POST(req: Request) {
       } catch {}
     }
 
-    // Persist licenses into companies.notes
+    // Persist licenses and company metadata into companies.notes
     try {
       await admin.from("companies").update({
-        notes: JSON.stringify({ licenses: storedLicenses }),
+        notes: JSON.stringify({
+          licenses: storedLicenses,
+          companyType,
+          memberCount,
+          branchRegion,
+          branchOffice,
+        }),
       }).eq("id", companyId)
     } catch (e) {
       console.error("Failed to save licenses in company notes:", e)

@@ -92,7 +92,11 @@ export function parseAmount(value: unknown): number | null {
 
 const amountish = z.preprocess((v) => parseAmount(v), z.number().nullable());
 const textish = z.preprocess(
-  (v) => (typeof v === 'string' ? (v.trim() || null) : v ?? null),
+  (v) => {
+    if (v === null || v === undefined) return null;
+    const s = String(v).trim();
+    return s || null;
+  },
   z.string().nullable()
 );
 
@@ -128,25 +132,27 @@ function normalizeCalendar(value: unknown): ReceiptCalendar {
 
 export const ReceiptLineSchema = z.object({
   description: z.preprocess((v) => String(v ?? '').trim(), z.string()).catch(''),
-  quantity: amountish.optional().default(null),
-  unit_price: amountish.optional().default(null),
-  amount: amountish.optional().default(null),
-  vat_amount: amountish.optional().default(null),
+  quantity: amountish.catch(null),
+  unit_price: amountish.catch(null),
+  amount: amountish.catch(null),
+  vat_amount: amountish.catch(null),
 });
 
 const ReceiptExtractionModelSchema = z.object({
-  classification: z.preprocess(normalizeClassification, z.enum(['purchase', 'sale'])),
-  receipt_date: textish.optional().default(null),
+  // Every field degrades independently: one malformed value from the model must
+  // not discard the whole extraction (the form would otherwise stay empty).
+  classification: z.preprocess(normalizeClassification, z.enum(['purchase', 'sale'])).catch('purchase'),
+  receipt_date: textish.catch(null),
   calendar: z.preprocess((v) => normalizeCalendar(v), z.enum(['gregorian', 'ethiopian', 'unknown'])).catch('unknown'),
-  fs_number: textish.optional().default(null),
-  machine_number: textish.optional().default(null),
-  partner_name: textish.optional().default(null),
-  partner_tin: textish.optional().default(null),
-  buyer_tin: textish.optional().default(null),
-  seller_tin: textish.optional().default(null),
-  untaxed_amount: amountish.optional().default(null),
-  vat_amount: amountish.optional().default(null),
-  total_amount: amountish.optional().default(null),
+  fs_number: textish.catch(null),
+  machine_number: textish.catch(null),
+  partner_name: textish.catch(null),
+  partner_tin: textish.catch(null),
+  buyer_tin: textish.catch(null),
+  seller_tin: textish.catch(null),
+  untaxed_amount: amountish.catch(null),
+  vat_amount: amountish.catch(null),
+  total_amount: amountish.catch(null),
   vat_treatment: z.preprocess((v) => normalizeVatTreatment(v), z.enum(['standard', 'zero_rated', 'exempt', 'tot', 'unknown'])).catch('unknown'),
   supply_type: z.preprocess((v) => normalizeSupplyType(v), z.enum(['goods', 'services', 'mixed', 'unknown'])).catch('unknown'),
   wht_rate: z.preprocess(
@@ -155,10 +161,18 @@ const ReceiptExtractionModelSchema = z.object({
       return n === 2 || n === 3 ? n : 0;
     },
     z.union([z.literal(0), z.literal(2), z.literal(3)])
-  ),
-  wht_suggested_rate: amountish.optional().default(null),
-  lines: z.array(ReceiptLineSchema).optional().default([]),
-  confidence_notes: z.array(z.string()).optional().default([]),
+  ).catch(0),
+  wht_suggested_rate: amountish.catch(null),
+  lines: z
+    .preprocess((v) => (Array.isArray(v) ? v : []), z.array(ReceiptLineSchema))
+    .catch([]),
+  confidence_notes: z
+    .preprocess((v) => {
+      if (Array.isArray(v)) return v.map((note) => String(note));
+      if (typeof v === 'string' && v.trim()) return [v.trim()];
+      return [];
+    }, z.array(z.string()))
+    .catch([]),
 });
 
 export type ReceiptExtractionModelResult = z.infer<typeof ReceiptExtractionModelSchema>;
@@ -428,27 +442,36 @@ export function parseTesseractTextFallback(
       }
     }
 
-    const hasAmount = (label: RegExp) => {
+    const hasAmount = (label: RegExp, opts: { rejectTinLike?: boolean } = {}) => {
       if (!label.test(line)) return null;
       const matches = [...line.matchAll(amountRegex)];
-      if (matches.length === 0) return null;
-      const last = matches[matches.length - 1][0].replace(/,/g, '').replace(/\s/g, '');
-      const parsed = parseFloat(last);
-      return Number.isFinite(parsed) ? parsed : null;
+      for (let m = matches.length - 1; m >= 0; m--) {
+        const cleaned = matches[m][0].replace(/,/g, '').replace(/\s/g, '');
+        // TIN / VAT registration numbers are 9-12 digit integers without decimals.
+        if (opts.rejectTinLike && /^\d{9,12}$/.test(cleaned)) continue;
+        const parsed = parseFloat(cleaned);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+      return null;
     };
 
     if (untaxed_amount === null && /(sub\s*total|taxable\s*(?:amount)?|net\s*amount|amount\s*before)/i.test(line) && !/\bvat\b/i.test(line)) {
-      untaxed_amount = hasAmount(/$/);
+      untaxed_amount = hasAmount(/$/, { rejectTinLike: true });
     }
 
+    // "VAT No: 0012345678" is a VAT registration number, not a tax amount.
+    const vatRegistrationLine =
+      /\bvat\b/i.test(line) &&
+      /(?:no|number|#|id|reg(?:istration)?|tin)\b/i.test(line) &&
+      !/(total|amount|15\s*%|%)/i.test(line);
     // "Total VAT" must be treated as VAT, never as the grand total.
-    if (vat_amount === null && /\bvat\b|value\s*added/i.test(line) && !/reg/i.test(line)) {
-      vat_amount = hasAmount(/$/);
+    if (vat_amount === null && !vatRegistrationLine && /\bvat\b|value\s*added/i.test(line) && !/reg/i.test(line)) {
+      vat_amount = hasAmount(/$/, { rejectTinLike: true });
     }
 
     if (total_amount === null && /\b(grand\s*total|total)\b/i.test(line)) {
       if (!/sub\s*total|vat|wht|withhold|tax|amount\s*before/i.test(line)) {
-        total_amount = hasAmount(/$/);
+        total_amount = hasAmount(/$/, { rejectTinLike: true });
       }
     }
 
@@ -546,7 +569,7 @@ RULES
 2. Dates: return the date exactly as printed in YYYY-MM-DD. If the document uses the Ethiopian calendar (ዓ.ም / E.C.), keep the Ethiopian year and set "calendar": "ethiopian" — do not convert it yourself. If it prints both calendars, use the Gregorian date and set "calendar": "gregorian".
 3. Names: preserve the vendor/customer name exactly as printed. If the document is bilingual, prefer the Latin-script legal name; if only Amharic is printed, return the Amharic name unchanged.
 4. TINs: Ethiopian TINs have 10 digits. Return buyer_tin and seller_tin separately when visible. partner_tin is the external party's TIN. Never return our own TIN as partner_tin.
-5. FS number: fiscal serial from the POS slip (e.g. "FS 0012345"), otherwise the invoice number. machine_number: the ERCA POS machine ID (e.g. AEB..., MRC..., MC..., POS...). Return null rather than guessing.
+5. FS number: the fiscal serial digits printed after "FS" (e.g. "0012345"), returned without the "FS" prefix; otherwise the invoice number. machine_number: the ERCA POS machine ID (e.g. AEB..., MRC..., MC..., POS...). Return null rather than guessing.
 6. Amounts are numbers in ETB: untaxed_amount (before tax), vat_amount (printed VAT), total_amount (grand total including tax). Do not apply 15% yourself when the document states otherwise.
 7. vat_treatment: "standard" (15% VAT charged), "zero_rated", "exempt", "tot" (2% turnover tax, no VAT), or "unknown".
 8. supply_type: "goods", "services", "mixed", or "unknown".
@@ -583,6 +606,12 @@ function parseJsonLoose(text: string): any {
   const end = trimmed.lastIndexOf('}');
   const candidate = start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed;
   return JSON.parse(candidate);
+}
+
+function stripLabelPrefix(value: string | null, label: RegExp): string | null {
+  if (!value) return null;
+  const stripped = value.trim().replace(label, '').trim();
+  return stripped || value.trim() || null;
 }
 
 function finalizeExtraction(
@@ -662,8 +691,11 @@ function finalizeExtraction(
     classification,
     receipt_date: resolved.date,
     calendar: resolved.calendar,
-    fs_number: raw.fs_number,
-    machine_number: raw.machine_number,
+    fs_number: stripLabelPrefix(raw.fs_number, /^f\.?\s*s\.?\s*[:#\-.\s]+/i),
+    machine_number: stripLabelPrefix(
+      raw.machine_number,
+      /^(?:machine|m\/c|device|terminal|cash\s*register)\s*(?:no|number|#|id)?\s*[:#\-.\s]+/i
+    ),
     partner_name: raw.partner_name,
     partner_tin:
       partnerTin && normCompanyTin && partnerTin.replace(/\D/g, '') === normCompanyTin ? null : partnerTin,
@@ -682,6 +714,29 @@ function finalizeExtraction(
   };
 }
 
+type VisionAttempt = {
+  parsed: ReceiptExtractionModelResult;
+  rawText: string;
+  model: string;
+};
+
+/** Higher is better; used to decide whether a stronger model is needed. */
+function extractionScore(result: ReceiptExtractionModelResult): number {
+  let score = 0;
+  if (result.fs_number) score += 2;
+  if (result.machine_number) score += 1;
+  if (result.partner_name) score += 2;
+  if (result.partner_tin) score += 1;
+  if (result.receipt_date) score += 1;
+  if (result.untaxed_amount !== null) score += 1;
+  if (result.vat_amount !== null) score += 1;
+  if (result.total_amount !== null) score += 2;
+  if (result.lines.length > 0) score += 1;
+  return score;
+}
+
+const COMPLETE_EXTRACTION_SCORE = 8;
+
 export async function extractReceiptWithVisionLLM(
   input: ExtractionInput
 ): Promise<{ result: ReceiptExtractionResult; rawText: string; engine: 'vision-llm' | 'tesseract-fallback' }> {
@@ -694,25 +749,72 @@ export async function extractReceiptWithVisionLLM(
     throw new Error('Company identity (name or TIN) is required to classify a receipt.');
   }
 
-  // Local audit text. PDFs are skipped: Tesseract cannot read them.
-  const tesseractPromises: Promise<string>[] = [];
-  if (companyDoc) tesseractPromises.push(runTesseract(companyDoc.buffer, companyDoc.filename, companyDoc.mimeType));
-  if (posSlip) tesseractPromises.push(runTesseract(posSlip.buffer, posSlip.filename, posSlip.mimeType));
-
-  const tesseractTexts = await Promise.all(tesseractPromises);
-  const rawAuditText = tesseractTexts.filter(Boolean).join('\n\n--- NEXT IMAGE ---\n\n').trim();
+  const docs = [companyDoc, posSlip].filter(Boolean) as NonNullable<
+    ExtractionInput['companyDocument']
+  >[];
 
   const geminiApiKey =
     process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.GOOGLE_GENAI_API_KEY;
   const openaiApiKey = process.env.OPENAI_API_KEY;
 
+  // Tesseract is slow (and cannot read PDFs). It is now only executed when
+  // every vision engine fails, so a healthy Gemini call answers immediately.
+  const runTesseractFallback = async (reasonNote?: string) => {
+    const tesseractTexts = await Promise.all(
+      docs.map((doc) => runTesseract(doc.buffer, doc.filename, doc.mimeType))
+    );
+    const rawAuditText = tesseractTexts
+      .filter(Boolean)
+      .join('\n\n--- NEXT IMAGE ---\n\n')
+      .trim();
+
+    const fallback = parseTesseractTextFallback(rawAuditText, ourCompanyTin, ourCompanyName);
+    if (reasonNote) fallback.confidence_notes.push(reasonNote);
+    if (!rawAuditText) {
+      fallback.confidence_notes.push(
+        'Vision models could not read this document and the local OCR binary returned no text. Fill the fields manually or check GEMINI_API_KEY.'
+      );
+    }
+
+    return {
+      result: fallback,
+      rawText: rawAuditText || 'No plain text could be extracted from the uploaded document.',
+      engine: 'tesseract-fallback' as const,
+    };
+  };
+
   if (geminiApiKey) {
     try {
-      const ai = new GoogleGenAI({ apiKey: geminiApiKey, apiVersion: 'v1beta' });
+      // Keep every attempt inside the route's 60s maxDuration.
+      const visionDeadline = Date.now() + 48_000;
+      const budgetLeft = () => visionDeadline - Date.now();
+      const withTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T> =>
+        new Promise<T>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
+          promise.then(
+            (value) => {
+              clearTimeout(timer);
+              resolve(value);
+            },
+            (err) => {
+              clearTimeout(timer);
+              reject(err);
+            }
+          );
+        });
+      const ai = new GoogleGenAI({
+        apiKey: geminiApiKey,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          timeout: 45_000,
+          // The SDK retries 5xx up to 5 times by default; our model chain is
+          // the fallback strategy, so fail fast and try the next model instead.
+          retryOptions: { attempts: 1 },
+        },
+      });
       const parts: any[] = [{ text: SYSTEM_PROMPT(ourCompanyName, ourCompanyTin) }];
 
-      for (const doc of [companyDoc, posSlip]) {
-        if (!doc) continue;
+      for (const doc of docs) {
         parts.push({
           inlineData: {
             mimeType: doc.mimeType || 'image/jpeg',
@@ -725,40 +827,86 @@ export async function extractReceiptWithVisionLLM(
         .split(',')
         .map((m) => m.trim())
         .filter(Boolean);
-      const modelsToTry = configured.length
+      // Gemini 2.x models are retired for new API keys (they return 404).
+      // gemini-flash-latest is an alias that tracks the current flash model.
+      const flashModels = configured.length
         ? configured
-        : ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'];
+        : ['gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-flash-latest'];
+      const proModel = (process.env.GEMINI_VISION_PRO_MODEL || 'gemini-3.1-pro-preview').trim();
 
-      let rawJsonText = '';
+      const bestHolder: { best: VisionAttempt | null } = { best: null };
       let lastError: unknown = null;
 
-      for (const model of modelsToTry) {
-        try {
-          const response = await ai.models.generateContent({
+      const tryModel = async (model: string): Promise<VisionAttempt | null> => {
+        const startedAt = Date.now();
+        const callBudget = Math.min(30_000, Math.max(5_000, budgetLeft() - 2_000));
+        const response = await withTimeout(
+          ai.models.generateContent({
             model,
             contents: [{ role: 'user', parts }],
-            config: { responseMimeType: 'application/json' },
-          });
-          if (response?.text) {
-            rawJsonText = response.text;
-            break;
-          }
+            config: { responseMimeType: 'application/json', temperature: 0 },
+          }),
+          callBudget
+        );
+        if (!response?.text) return null;
+
+        const parsed = ReceiptExtractionModelSchema.safeParse(parseJsonLoose(response.text));
+        if (!parsed.success) {
+          console.warn(`Vision model ${model} returned unusable JSON:`, parsed.error.flatten());
+          return null;
+        }
+
+        const attempt: VisionAttempt = {
+          parsed: parsed.data,
+          rawText: response.text,
+          model,
+        };
+        const score = extractionScore(attempt.parsed);
+        console.info(`Gemini ${model}: ${Date.now() - startedAt}ms, score ${score}`);
+        if (!bestHolder.best || score > extractionScore(bestHolder.best.parsed)) {
+          bestHolder.best = attempt;
+        }
+        return attempt;
+      };
+
+      for (const model of flashModels) {
+        if (budgetLeft() < 8_000) break;
+        try {
+          const attempt = await tryModel(model);
+          if (attempt && extractionScore(attempt.parsed) >= COMPLETE_EXTRACTION_SCORE) break;
         } catch (err) {
           lastError = err;
           console.warn(`Vision model ${model} failed:`, err);
         }
       }
 
-      if (rawJsonText) {
-        const parsedJson = parseJsonLoose(rawJsonText);
-        const parsed = ReceiptExtractionModelSchema.parse(parsedJson);
+      // Gemini Vision Pro second pass: runs whenever the fast models are
+      // unavailable or only produced partial fields.
+      const bestScore = bestHolder.best ? extractionScore(bestHolder.best.parsed) : -1;
+      if (bestScore < COMPLETE_EXTRACTION_SCORE && budgetLeft() > 8_000 && !flashModels.includes(proModel)) {
+        try {
+          await tryModel(proModel);
+        } catch (err) {
+          lastError = err;
+          console.warn(`Vision Pro model ${proModel} failed:`, err);
+        }
+      }
+
+      const best = bestHolder.best;
+      if (best) {
+        const chosen: VisionAttempt = best;
+        const usedPro = chosen.model === proModel;
         return {
-          result: finalizeExtraction(parsed, ourCompanyTin, ''),
-          rawText: rawAuditText || rawJsonText,
+          result: finalizeExtraction(
+            chosen.parsed,
+            ourCompanyTin,
+            usedPro ? `Extracted with the ${proModel} vision fallback - verify fields.` : ''
+          ),
+          rawText: chosen.rawText,
           engine: 'vision-llm',
         };
       }
-      console.error('All Gemini models failed:', lastError);
+      console.error('All Gemini vision models failed:', lastError);
     } catch (visionErr) {
       console.error('Gemini Vision extraction failed:', visionErr);
     }
@@ -767,13 +915,14 @@ export async function extractReceiptWithVisionLLM(
   if (openaiApiKey) {
     try {
       const content: any[] = [{ type: 'text', text: SYSTEM_PROMPT(ourCompanyName, ourCompanyTin) }];
-      for (const doc of [companyDoc, posSlip]) {
-        if (!doc) continue;
+      for (const doc of docs) {
         // Chat Completions vision accepts images only; skip PDFs here.
         if (isPdfFile(doc.mimeType, doc.filename)) continue;
         content.push({
           type: 'image_url',
-          image_url: { url: `data:${doc.mimeType || 'image/jpeg'};base64,${doc.buffer.toString('base64')}` },
+          image_url: {
+            url: `data:${doc.mimeType || 'image/jpeg'};base64,${doc.buffer.toString('base64')}`,
+          },
         });
       }
 
@@ -794,12 +943,19 @@ export async function extractReceiptWithVisionLLM(
         const data = await res.json();
         const contentStr = data.choices?.[0]?.message?.content;
         if (contentStr) {
-          const parsed = ReceiptExtractionModelSchema.parse(parseJsonLoose(contentStr));
-          return {
-            result: finalizeExtraction(parsed, ourCompanyTin, 'Extracted with OpenAI vision fallback.'),
-            rawText: rawAuditText || contentStr,
-            engine: 'vision-llm',
-          };
+          const parsed = ReceiptExtractionModelSchema.safeParse(parseJsonLoose(contentStr));
+          if (parsed.success) {
+            return {
+              result: finalizeExtraction(
+                parsed.data,
+                ourCompanyTin,
+                'Extracted with OpenAI vision fallback.'
+              ),
+              rawText: contentStr,
+              engine: 'vision-llm',
+            };
+          }
+          console.warn('OpenAI vision returned unusable JSON:', parsed.error.flatten());
         }
       }
     } catch (openAiErr) {
@@ -807,15 +963,7 @@ export async function extractReceiptWithVisionLLM(
     }
   }
 
-  const fallback = parseTesseractTextFallback(rawAuditText, ourCompanyTin, ourCompanyName);
-  if (!rawAuditText) {
-    fallback.confidence_notes.push(
-      'No vision model is configured and the local OCR binary returned no text. Fill the fields manually or set GEMINI_API_KEY.'
-    );
-  }
-  return {
-    result: fallback,
-    rawText: rawAuditText || 'No plain text could be extracted from the uploaded document.',
-    engine: 'tesseract-fallback',
-  };
+  return runTesseractFallback(
+    'Vision model extraction failed; the local Tesseract fallback was used.'
+  );
 }

@@ -43,9 +43,13 @@ export async function handleOcrPost(req: Request): Promise<NextResponse> {
 
   const form = await req.formData();
   const memberships = await getMemberships(ctx);
+  const membershipIds = new Set(memberships.map((m) => m.company_id));
   const membershipCompanyId = memberships[0]?.company_id ?? null;
   const requestedCompanyId = String(form.get('companyId') || '') || null;
-  const companyId = ctx.isPlatformAdmin ? requestedCompanyId || membershipCompanyId : membershipCompanyId;
+  const companyId =
+    requestedCompanyId && (ctx.isPlatformAdmin || membershipIds.has(requestedCompanyId))
+      ? requestedCompanyId
+      : membershipCompanyId;
 
   if (!companyId) {
     return NextResponse.json({ error: 'No company is associated with this account' }, { status: 403 });
